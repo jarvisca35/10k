@@ -71,7 +71,7 @@ To get the command menu in Telegram, send `/setcommands` to BotFather, pick your
 
 Render settings stay the same as before, except the build no longer installs anything.
 
-1. Merge the `plan-bot` branch into `main` on GitHub when you're happy with it (or point the Render worker at the `plan-bot` branch to try it first).
+1. Put the new code on GitHub: in the `10k` repo, make a branch called `old-bot` from `main` as a backup, then on `main` use Add file, Upload files with `index.js`, `jobs.js`, `plan.js`, `util.js`, `store.js`, `data.js`, `package.json`, `.gitignore` and `README.md`, letting them replace the old ones. Commit.
 2. In Render, open the worker, then Settings. Build Command: `npm install` (it installs nothing now, which is fine). Start Command: `node index.js`.
 3. Environment stays the same: `BOT_TOKEN`, `CHAT_ID`, and optional `TIMEZONE` and `START_DATE`.
 4. Deploy. You should get "10k bot is running with your new plans". Send `/today` to see the day.
