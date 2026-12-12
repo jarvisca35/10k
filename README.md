@@ -85,6 +85,12 @@ The bot saves check-ins, math scores, checkpoints and ideas in `data.json`. Rend
 
 Without a disk, send `/export` before each deploy to keep a copy.
 
+## If a Render deploy fails
+
+Render runs this service as a Web Service, and a Web Service deploy fails when nothing answers on its port (the log says "No open ports detected"). The bot now answers on `$PORT` with a one-line "10k bot ok" page, so it passes that check. It also still works as a Background Worker, which has no port.
+
+If the service shows as suspended in the Render dashboard, open it and press Resume Service before you deploy.
+
 ## Change things
 
 - Times, days and wording: `jobs.js`

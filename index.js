@@ -319,6 +319,12 @@ async function main() {
   if (PREVIEW > -1) return preview(process.argv[PREVIEW + 1] || nyNow().date);
   if (!TOKEN) { console.error('Set BOT_TOKEN.'); process.exit(1); }
   if (!CHAT_ID) console.log('CHAT_ID is not set. Message the bot and it will reply with your chat ID.');
+  // Render "Web Service" deploys fail unless something listens on $PORT. A background
+  // worker has no PORT, so this only runs where it's needed.
+  if (process.env.PORT) {
+    require('http').createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('10k bot ok'); })
+      .listen(Number(process.env.PORT), '0.0.0.0', () => console.log(`Health check listening on port ${process.env.PORT}`));
+  }
   await tg('deleteWebhook', {}).catch(() => {});
   if (CHAT_ID) await send(`✅ 10k bot is running with your new plans. Send /today to see today's schedule.`).catch((e) => console.error(e.message));
   setInterval(() => tick().catch((e) => console.error('tick:', e.message)), 20000);
