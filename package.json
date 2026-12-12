@@ -1,13 +1,11 @@
 {
   "name": "10k-bot",
-  "version": "1.0.0",
-  "description": "Telegram accountability bot for August 10k goal, gym, and meal prep discipline",
+  "version": "2.0.0",
+  "description": "Telegram accountability bot: 10k messages plus trading study, side income and reset plans with a nightly check-in",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "preview": "node index.js --preview"
   },
-  "dependencies": {
-    "node-telegram-bot-api": "^0.66.0",
-    "node-cron": "^3.0.3"
-  }
+  "engines": { "node": ">=18" }
 }
