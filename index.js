@@ -1,246 +1,337 @@
-const TelegramBot = require('node-telegram-bot-api');
-const cron = require('node-cron');
-const {
-  quotes,
-  bibleVerses,
-  workouts,
-  mondayChecklist,
-  dailyChecklist,
-  reflectionPrompts,
-  middayChallenges,
-  afternoonPushes,
-  currentChallenge,
-} = require('./data');
+// 10k bot: your original accountability messages plus the trading study, side income
+// and reset plans, and a nightly check-in. No libraries needed. Node 18 or newer.
+//   BOT_TOKEN  your bot token from BotFather (required)
+//   CHAT_ID    your Telegram chat ID; the bot only talks to this chat (send /chatid to get it)
+//   DATA_DIR   folder for data.json (default ./data); point it at a Render disk to keep history
+//   START_DATE day 1 of the run for the day counter (default 2026-08-01)
+//   TIMEZONE   default America/New_York
+// Preview a day without Telegram:  node index.js --preview 2026-12-14
+const os = require('os');
+const path = require('path');
+const P = require('./plan');
+const { JOBS, workoutText, checklistText, challengeFor, RULES, randomFrom } = require('./jobs');
+const D = require('./data');
+const { esc, nyNow, addDays, daysBetween, dowOf } = require('./util');
+const { Store } = require('./store');
 
 const TOKEN = process.env.BOT_TOKEN;
-const CHAT_ID = process.env.CHAT_ID;
-const TZ = process.env.TIMEZONE || 'America/New_York';
-
-// Day 1 of the run. Counter never resets — it just keeps climbing.
-// Change this in Render env vars if you want a different start date.
+const CHAT_ID = process.env.CHAT_ID ? String(process.env.CHAT_ID).trim() : '';
 const START_DATE = process.env.START_DATE || '2026-08-01';
+const PREVIEW = process.argv.indexOf('--preview');
+const store = new Store(PREVIEW > -1 ? path.join(os.tmpdir(), 'tenk-preview') : (process.env.DATA_DIR || path.join(__dirname, 'data')));
 
-if (!TOKEN || !CHAT_ID) {
-  console.error('Missing BOT_TOKEN or CHAT_ID environment variables.');
-  process.exit(1);
-}
-
-const bot = new TelegramBot(TOKEN, { polling: true });
-
-function send(message) {
-  bot.sendMessage(CHAT_ID, message).catch((err) => {
-    console.error('Failed to send message:', err.message);
+// ---------- Telegram ----------
+async function tg(method, body) {
+  const res = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.timeout(70000),
   });
+  const json = await res.json();
+  if (!json.ok) { const e = new Error(`${method}: ${json.description}`); e.code = json.error_code; throw e; }
+  return json.result;
+}
+const send = (text, extra = {}) => tg('sendMessage', { chat_id: CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true, ...extra });
+
+// ---------- Day context ----------
+function context(date) {
+  const d = daysBetween(P.TRADING_START, date);
+  const n = Math.floor(d / 7) + 1;
+  const tradingWeek = d >= 0 && n <= P.TRADING_WEEKS.length ? { ...P.TRADING_WEEKS[n - 1], n } : null;
+  const s = daysBetween(P.SIDE_START, date);
+  return { date, dow: dowOf(date), dayNumber: Math.max(daysBetween(START_DATE, date) + 1, 1), tradingWeek, sideWeek: s >= 0 ? Math.floor(s / 7) + 1 : 0, store };
 }
 
-function randomFrom(list) {
-  return list[Math.floor(Math.random() * list.length)];
+function runsOn(job, date) {
+  if (job.date) return job.date === date;
+  if (!job.days.includes(dowOf(date))) return false;
+  if (job.from && date < job.from) return false;
+  if (job.until && date > job.until) return false;
+  return true;
 }
 
-function now() {
-  return new Date(new Date().toLocaleString('en-US', { timeZone: TZ }));
+function render(job, ctx) {
+  if (job.action === 'checkin') return `✅ <b>Nightly check-in</b>, ${P.CHECKIN_QUESTIONS.length} yes or no questions`;
+  return job.text(ctx);
 }
 
-function todayIndex() {
-  return now().getDay();
+function jobsFor(date) {
+  const ctx = context(date);
+  return JOBS.filter((j) => runsOn(j, date))
+    .map((j) => ({ job: j, text: render(j, ctx) }))
+    .filter((x) => x.text)
+    .sort((a, b) => a.job.time.localeCompare(b.job.time));
 }
 
-// Rolling day count — keeps going past month boundaries, never resets
-function dayNumber() {
-  const start = new Date(`${START_DATE}T00:00:00`);
-  const today = now();
-  const diff = Math.floor((today - start) / (1000 * 60 * 60 * 24)) + 1;
-  return Math.max(diff, 1);
+// ---------- Check-in ----------
+function checkinKeyboard(date, idx) {
+  return { inline_keyboard: [[
+    { text: 'Yes', callback_data: `ci:${date}:${idx}:y` },
+    { text: 'No', callback_data: `ci:${date}:${idx}:n` },
+  ]] };
+}
+function questionText(idx) {
+  return `✅ <b>Nightly check-in</b> (${idx + 1}/${P.CHECKIN_QUESTIONS.length})\n\n${esc(P.CHECKIN_QUESTIONS[idx])}`;
 }
 
-function formatWorkout(dayIndex) {
-  const w = workouts[dayIndex];
-  return `🏋️ Today's split: ${w.title}\n` + w.exercises.map((e) => `• ${e}`).join('\n');
+async function startCheckin(date) {
+  // Answers live in "pending" until the last question, so a half-done redo never wipes a finished day.
+  const msg = await send(questionText(0), { reply_markup: checkinKeyboard(date, 0) });
+  store.data.pending = { date, idx: 0, msgId: msg.message_id, answers: P.CHECKIN_QUESTIONS.map(() => null) };
+  store.save();
 }
 
-function formatChecklist(items, header) {
-  return `${header}\n` + items.map((i) => `☐ ${i}`).join('\n');
+function scoreOf(c) { return c.answers.filter((a) => a === true).length; }
+
+function repeatedNos(date) {
+  const out = [];
+  P.CHECKIN_QUESTIONS.forEach((q, i) => {
+    const three = [0, 1, 2].every((k) => {
+      const c = store.data.checkins[addDays(date, -k)];
+      return c && c.done && c.answers[i] === false;
+    });
+    if (three) out.push(P.CHECKIN_SHORT[i]);
+  });
+  return out;
 }
 
-function formatChallenge() {
-  const c = currentChallenge(now());
-  return `🔥 THIS WEEK'S CHALLENGE\n\n${c.title}\n${c.detail}`;
+function summary(date) {
+  const c = store.data.checkins[date];
+  const score = scoreOf(c);
+  let t = `✅ <b>Check-in done: ${score}/${P.CHECKIN_QUESTIONS.length}</b> ${score >= 5 ? '🔥' : ''}\n\n`;
+  t += P.CHECKIN_SHORT.map((s, i) => `${c.answers[i] ? '✅' : '❌'} ${esc(s)}`).join('\n');
+  t += score >= 5 ? '\n\nThat hits the aim of 5.' : '\n\nThe aim is 5. A missed day is data, not a failure.';
+  const rep = repeatedNos(date);
+  if (rep.length) t += `\n\n⚠️ Three no's in a row on: ${rep.map(esc).join(', ')}. Change the setting or habit behind it rather than trying harder.`;
+  return t;
 }
 
-const rulesText =
-  '🎯 Prop Account Rules:\n$1,500 total profit target\nNo single day above 50% of total profit\nProcess over profit. Every trade justified before entry.';
-
-// ============ SCHEDULED MESSAGES ============
-
-// 6:20 AM - Wake up
-cron.schedule('20 6 * * *', () => {
-  send(`⏰ 6:20 AM. Feet on the floor.\nDay ${dayNumber()} of the run. $10k a month is the target. Let's work.`);
-}, { timezone: TZ });
-
-// 6:25 AM - Motivational quote
-cron.schedule('25 6 * * *', () => {
-  send(`💬 ${randomFrom(quotes)}`);
-}, { timezone: TZ });
-
-// 6:30 AM - Breakfast
-cron.schedule('30 6 * * *', () => {
-  send('🍳 6:30 AM. Breakfast — stick to what you prepped.');
-}, { timezone: TZ });
-
-// Monday 6:35 AM - Weekly setup checklist
-cron.schedule('35 6 * * 1', () => {
-  send(formatChecklist(mondayChecklist, '📋 Monday Setup Checklist:'));
-}, { timezone: TZ });
-
-// Monday 6:38 AM - New weekly challenge drops
-cron.schedule('38 6 * * 1', () => {
-  send(formatChallenge());
-}, { timezone: TZ });
-
-// 6:40 AM - Leave the house
-cron.schedule('40 6 * * *', () => {
-  send('🚪 6:40 AM. Out the door. Focus mode on.');
-}, { timezone: TZ });
-
-// 12:00 PM - Bible verse
-cron.schedule('0 12 * * *', () => {
-  send(`🙏 ${randomFrom(bibleVerses)}`);
-}, { timezone: TZ });
-
-// 12:30 PM - Midday micro-challenge
-cron.schedule('30 12 * * *', () => {
-  send(`⚡ ${middayChallenges[todayIndex()]}`);
-}, { timezone: TZ });
-
-// Wednesday 1:00 PM - Midweek weekly-challenge nudge
-cron.schedule('0 13 * * 3', () => {
-  send(`🔥 Midweek check — still holding it?\n\n${currentChallenge(now()).title}`);
-}, { timezone: TZ });
-
-// 3:00 PM - Afternoon push
-cron.schedule('0 15 * * *', () => {
-  send(`💪 ${afternoonPushes[todayIndex()]}`);
-}, { timezone: TZ });
-
-// 5:00 PM - Off work
-cron.schedule('0 17 * * *', () => {
-  send('🏁 5:00 PM. Shift done. Do not go home and sit down — go straight to the gym.');
-}, { timezone: TZ });
-
-// 5:30 PM - Gym with today's exercises
-cron.schedule('30 17 * * *', () => {
-  send(`🏋️ 5:30 PM. Gym time.\n\n${formatWorkout(todayIndex())}\n\nRest 45-60 sec between sets. Keep the pace up.`);
-}, { timezone: TZ });
-
-// 7:15 PM - Dinner
-cron.schedule('15 19 * * *', () => {
-  send('🍽️ 7:15 PM. Dinner — from your prep, not a shortcut. Protein first.');
-}, { timezone: TZ });
-
-// 8:00 PM - Trading review + rules
-cron.schedule('0 20 * * *', () => {
-  send(`📈 8:00 PM. Trading review.\n${rulesText}`);
-}, { timezone: TZ });
-
-// 8:45 PM - Read
-cron.schedule('45 20 * * *', () => {
-  send('📖 8:45 PM. Reading time.');
-}, { timezone: TZ });
-
-// 9:30 PM - Daily checklist
-cron.schedule('30 21 * * *', () => {
-  send(formatChecklist(dailyChecklist, `✅ Day ${dayNumber()} Checklist:`));
-}, { timezone: TZ });
-
-// 9:45 PM - Nightly reflection
-cron.schedule('45 21 * * *', () => {
-  send(`🧠 Reflection:\n${reflectionPrompts[todayIndex()]}`);
-}, { timezone: TZ });
-
-// Sunday 9:50 PM - Week close-out
-cron.schedule('50 21 * * 0', () => {
-  send(
-    `🏁 Week's done. Challenge was: ${currentChallenge(now()).title}\n\n` +
-    'Did you hold it? Be honest with yourself.\n\n' +
-    'What worked this week?\nWhat cost you?\nWhat changes Monday?'
-  );
-}, { timezone: TZ });
-
-// 10:15 PM - Sleep
-cron.schedule('15 22 * * *', () => {
-  send('🌙 10:15 PM. Phone down, lights out. Tomorrow depends on tonight.');
-}, { timezone: TZ });
-
-// ============ ON-DEMAND COMMANDS ============
-
-function isOwner(msg) {
-  return String(msg.chat.id) === String(CHAT_ID);
+async function onCallback(cq) {
+  const [kind, date, idxStr, ans] = String(cq.data || '').split(':');
+  await tg('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
+  if (kind !== 'ci') return;
+  const pend = store.data.pending;
+  const idx = Number(idxStr);
+  if (!pend || pend.date !== date || pend.idx !== idx) return;
+  pend.answers[idx] = ans === 'y';
+  pend.idx += 1;
+  const msg = { chat_id: CHAT_ID, message_id: cq.message.message_id, parse_mode: 'HTML' };
+  if (pend.idx < P.CHECKIN_QUESTIONS.length) {
+    store.save();
+    await tg('editMessageText', { ...msg, text: questionText(pend.idx), reply_markup: checkinKeyboard(date, pend.idx) });
+  } else {
+    store.data.checkins[date] = { answers: pend.answers, done: true };
+    store.data.pending = null;
+    store.save();
+    await tg('editMessageText', { ...msg, text: summary(date) });
+  }
 }
 
-bot.onText(/\/quote/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, `💬 ${randomFrom(quotes)}`);
-});
+// ---------- Commands ----------
+const HELP = `<b>Commands</b>
+/today  everything on today's schedule
+/workout  today's gym plan
+/checklist  daily checklist
+/challenge  this week's challenge
+/reflect  tonight's reflection prompt
+/rules  trading account rules
+/quote  /verse  /goal  /day
+/week  this week's trading focus, book and checkpoint
+/checkin  start tonight's check-in now
+/stats  last 7 days: check-in scores, math scores, checkpoints
+/math 42  log your mental math score
+/checkpoint  mark this week's trading checkpoint done
+/idea text  save a video idea (/ideas lists them)
+/pause and /resume  stop or restart reminders
+/export  send yourself a backup of your data`;
 
-bot.onText(/\/verse/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, `🙏 ${randomFrom(bibleVerses)}`);
-});
+async function onMessage(m) {
+  const text = (m.text || '').trim();
+  const [cmdRaw, ...rest] = text.split(/\s+/);
+  const cmd = cmdRaw.toLowerCase().replace(/@.*$/, '');
+  const arg = rest.join(' ').trim();
+  const today = nyNow().date;
 
-bot.onText(/\/workout/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, formatWorkout(todayIndex()));
-});
+  switch (cmd) {
+    case '/start': case '/help':
+      return send(`Hi Jarvis. I send your daily 10k messages plus your trading, side income and reset reminders on New York time, and a check-in at 9:35 PM.\n\n${HELP}`);
+    case '/quote': return send(`💬 ${esc(randomFrom(D.quotes))}`);
+    case '/verse': return send(`🙏 ${esc(randomFrom(D.bibleVerses))}`);
+    case '/workout': return send(workoutText(dowOf(today)));
+    case '/checklist': return send(checklistText(D.dailyChecklist, `✅ <b>Day ${context(today).dayNumber} Checklist:</b>`));
+    case '/rules': return send(RULES);
+    case '/goal': return send(`🎯 Day ${context(today).dayNumber} of the run. Target: $10k a month.`);
+    case '/day': return send(`📅 Day ${context(today).dayNumber}.`);
+    case '/challenge': { const c = challengeFor(today); return send(`🔥 <b>THIS WEEK'S CHALLENGE</b>\n\n${esc(c.title)}\n${esc(c.detail)}`); }
+    case '/reflect': return send(`🧠 Reflection:\n${esc(D.reflectionPrompts[dowOf(today)])}`);
+    case '/chatid':
+      return send(`Your chat ID is <code>${m.chat.id}</code>`);
+    case '/today': {
+      const list = jobsFor(today);
+      return send(`<b>Today, ${today}</b>${store.data.paused ? ' (paused)' : ''}\n\n` +
+        list.map((x) => `<b>${to12(x.job.time)}</b>  ${firstLine(x.text)}`).join('\n'));
+    }
+    case '/week': {
+      const ctx = context(today);
+      const w = ctx.tradingWeek;
+      let t = w
+        ? `📈 <b>Trading week ${w.n} of 12: ${esc(w.focus)}</b>\n\nEvenings: ${esc(w.study)}\nReading: ${esc(w.reading)}\nSaturday: ${esc(w.saturday)}\nSunday checkpoint: ${esc(w.checkpoint)} ${store.data.checkpoints[w.n] ? '✅' : ''}`
+        : (today < P.TRADING_START ? `📈 Trading week 1 starts Monday, ${P.TRADING_START}.` : '📈 The 12 weeks are finished. Time for plan v2.');
+      t += ctx.sideWeek === 1 ? '\n\n🚗 Side income: week one, a different task each day at 8 PM.'
+        : ctx.sideWeek > 1 ? '\n\n🚗 Side income: post daily at 8 PM, batch Saturday, numbers Sunday.' : '';
+      return send(t);
+    }
+    case '/checkin':
+      return startCheckin(today);
+    case '/math': {
+      const n = Number(arg);
+      if (!arg || Number.isNaN(n)) return send('Send it like this: /math 42');
+      store.data.math.push({ date: today, score: n });
+      store.save();
+      const last = store.data.math.slice(-5).map((x) => x.score);
+      return send(`🧠 Logged ${n}. Last ${last.length}: ${last.join(', ')}`);
+    }
+    case '/checkpoint': {
+      const w = context(today).tradingWeek;
+      if (!w) return send('No trading week is running right now.');
+      store.data.checkpoints[w.n] = true;
+      store.save();
+      return send(`✅ Week ${w.n} checkpoint marked done: ${esc(w.checkpoint)}`);
+    }
+    case '/idea':
+      if (!arg) return send('Send it like this: /idea Why the M4 has a fake engine sound');
+      store.data.ideas.push({ date: today, text: arg.slice(0, 300) });
+      store.save();
+      return send(`💡 Saved. ${store.data.ideas.filter((i) => i.date === today).length} today.`);
+    case '/ideas': {
+      const ideas = store.data.ideas.slice(-20);
+      return send(ideas.length ? '💡 <b>Saved ideas</b>\n' + ideas.map((i) => `• ${esc(i.text)}`).join('\n') : 'No ideas saved yet.');
+    }
+    case '/stats':
+      return send(stats(today));
+    case '/pause':
+      store.data.paused = true; store.save();
+      return send('⏸️ Reminders paused. /resume to turn them back on.');
+    case '/resume':
+      store.data.paused = false; store.save();
+      return send('▶️ Reminders back on.');
+    case '/export': {
+      const form = new FormData();
+      form.append('chat_id', CHAT_ID);
+      form.append('document', new Blob([JSON.stringify(store.data, null, 2)], { type: 'application/json' }), `planbot-${today}.json`);
+      const res = await fetch(`https://api.telegram.org/bot${TOKEN}/sendDocument`, { method: 'POST', body: form });
+      const j = await res.json();
+      if (!j.ok) throw new Error(`sendDocument: ${j.description}`);
+      return;
+    }
+    default:
+      return send(`I didn't catch that.\n\n${HELP}`);
+  }
+}
 
-bot.onText(/\/checklist/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, formatChecklist(dailyChecklist, `✅ Day ${dayNumber()} Checklist:`));
-});
+function stats(today) {
+  const days = [...Array(7)].map((_, k) => addDays(today, -k));
+  const done = days.map((d) => [d, store.data.checkins[d]]).filter(([, c]) => c && c.done);
+  let t = '📊 <b>Last 7 days</b>\n\n';
+  if (done.length) {
+    const scores = done.map(([d, c]) => `${d.slice(5)}: ${scoreOf(c)}/6`);
+    const avg = (done.reduce((s, [, c]) => s + scoreOf(c), 0) / done.length).toFixed(1);
+    t += `Check-ins: ${done.length} of 7, average ${avg}/6\n${scores.join('\n')}\n`;
+    const misses = P.CHECKIN_SHORT.map((s, i) => [s, done.filter(([, c]) => c.answers[i] === false).length]).filter(([, n]) => n > 0);
+    if (misses.length) t += `\nMost missed: ${misses.sort((a, b) => b[1] - a[1]).map(([s, n]) => `${esc(s)} (${n})`).join(', ')}\n`;
+  } else t += 'No check-ins yet this week.\n';
+  const math = store.data.math.filter((x) => x.date >= days[6]);
+  if (math.length) t += `\nMental math: ${math.map((x) => x.score).join(', ')}\n`;
+  const w = context(today).tradingWeek;
+  if (w) t += `\nTrading week ${w.n} of 12. Checkpoints done: ${Object.keys(store.data.checkpoints).length}`;
+  return t;
+}
 
-bot.onText(/\/rules/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, rulesText);
-});
+function firstLine(html) { return html.split('\n')[0]; }
+function to12(hhmm) {
+  let [h, m] = hhmm.split(':').map(Number);
+  const ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12 || 12;
+  return `${h}:${String(m).padStart(2, '0')} ${ap}`;
+}
 
-bot.onText(/\/goal/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, `🎯 Day ${dayNumber()} of the run. Target: $10k a month.`);
-});
+// ---------- Scheduler ----------
+async function tick() {
+  const now = nyNow();
+  for (const job of JOBS) {
+    if (job.time !== now.time || !runsOn(job, now.date)) continue;
+    if (store.data.fired[job.id] === now.date) continue;
+    store.data.fired[job.id] = now.date;
+    store.save();
+    if (store.data.paused) continue;
+    try {
+      if (job.action === 'checkin') {
+        const c = store.data.checkins[now.date];
+        if (!(c && c.done)) await startCheckin(now.date);
+      } else {
+        const text = job.text(context(now.date));
+        if (text) await send(text);
+      }
+    } catch (e) { console.error(`job ${job.id} failed:`, e.message); }
+  }
+}
 
-bot.onText(/\/day/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, `📅 Day ${dayNumber()}.`);
-});
+// ---------- Polling ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-bot.onText(/\/challenge/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, formatChallenge());
-});
+async function poll() {
+  for (;;) {
+    try {
+      const updates = await tg('getUpdates', { offset: store.data.lastUpdateId + 1, timeout: 50, allowed_updates: ['message', 'callback_query'] });
+      for (const u of updates) {
+        store.data.lastUpdateId = u.update_id;
+        store.save();
+        const chat = u.message ? u.message.chat : u.callback_query && u.callback_query.message && u.callback_query.message.chat;
+        if (!chat) continue;
+        const mine = CHAT_ID && String(chat.id) === CHAT_ID;
+        try {
+          if (!mine) {
+            // Before CHAT_ID is set, tell whoever writes their chat ID so you can set it. After that, ignore strangers.
+            if (!CHAT_ID && u.message) await tg('sendMessage', { chat_id: chat.id, text: `Your chat ID is ${chat.id}. Put it in CHAT_ID on Render, then redeploy.` });
+            continue;
+          }
+          if (u.callback_query) await onCallback(u.callback_query);
+          else if (u.message && u.message.text) await onMessage(u.message);
+        } catch (e) { console.error('update failed:', e.message); }
+      }
+    } catch (e) {
+      if (e.code === 409) console.error('Telegram says another copy of this bot is running with the same token. Stop the old worker.');
+      else console.error('poll error:', e.message);
+      await sleep(5000);
+    }
+  }
+}
 
-bot.onText(/\/reflect/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(msg.chat.id, `🧠 Reflection:\n${reflectionPrompts[todayIndex()]}`);
-});
+// ---------- Start ----------
+function preview(date) {
+  const plain = (s) => s.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  console.log(`=== ${date} (${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dowOf(date)]}) ===\n`);
+  for (const x of jobsFor(date)) console.log(`[${to12(x.job.time)}] ${plain(x.text)}\n`);
+}
 
-bot.onText(/\/help/, (msg) => {
-  if (!isOwner(msg)) return;
-  bot.sendMessage(
-    msg.chat.id,
-    '🤖 Commands:\n' +
-      '/quote — motivational quote\n' +
-      '/verse — Bible verse\n' +
-      '/workout — today\'s gym plan\n' +
-      '/checklist — daily checklist\n' +
-      '/challenge — this week\'s challenge\n' +
-      '/reflect — tonight\'s reflection prompt\n' +
-      '/rules — trading account rules\n' +
-      '/goal — day count + target\n' +
-      '/day — day number'
-  );
-});
+async function main() {
+  if (PREVIEW > -1) return preview(process.argv[PREVIEW + 1] || nyNow().date);
+  if (!TOKEN) { console.error('Set BOT_TOKEN.'); process.exit(1); }
+  if (!CHAT_ID) console.log('CHAT_ID is not set. Message the bot and it will reply with your chat ID.');
+  // Render "Web Service" deploys fail unless something listens on $PORT. A background
+  // worker has no PORT, so this only runs where it's needed.
+  if (process.env.PORT) {
+    require('http').createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('10k bot ok'); })
+      .listen(Number(process.env.PORT), '0.0.0.0', () => console.log(`Health check listening on port ${process.env.PORT}`));
+  }
+  await tg('deleteWebhook', {}).catch(() => {});
+  if (CHAT_ID) await send(`✅ 10k bot is running with your new plans. Send /today to see today's schedule.`).catch((e) => console.error(e.message));
+  setInterval(() => tick().catch((e) => console.error('tick:', e.message)), 20000);
+  tick().catch(() => {});
+  console.log(`10k bot running. Timezone: ${require('./util').TZ}. Day ${context(nyNow().date).dayNumber}.`);
+  await poll();
+}
 
-bot.on('polling_error', (err) => {
-  console.error('Polling error:', err.message);
-});
-
-console.log(`10k bot running. Timezone: ${TZ}. Day ${dayNumber()}.`);
+if (require.main === module) main();
+module.exports = { jobsFor, context, summary, repeatedNos, stats, store, runsOn, onMessage, onCallback, tick };
